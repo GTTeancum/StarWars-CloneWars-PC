@@ -57,6 +57,7 @@ typedef struct {
     uint8_t  in_type[16];
     int      logged;
     int      hor_c;             /* PC constant for the widescreen factor, -1 none */
+    int      zoom_blur;         /* screen-space program with four scene samples */
     int      writes_fog;        /* the program writes oFog */
     /* Constants below slot 96 (the D3D's own: c58/c59 viewport scale and
      * offset) when the PC has only 96: each gets a PC constant the program
@@ -894,6 +895,14 @@ static void vsh_capture(uint32_t pdecl, uint32_t pfunc, uint32_t phandle)
         }
         r->ninsn = n;
         memcpy(r->prog, gptr(pfunc + 4), (size_t)n * 16);
+        if (n == 5) {
+            /* ZoomBlurMtl.xvu: mov oPos,v1; four mad oTn.xy,v9,cN.x,cN.yz.
+             * Its positions are already in Xbox window coordinates. */
+            uint32_t hash = 2166136261u;
+            const uint8_t *code = (const uint8_t *)r->prog;
+            for (int j = 0; j < n * 16; j++) hash = (hash ^ code[j]) * 16777619u;
+            r->zoom_blur = hash == 0xEF224FCBu;
+        }
     } else {
         r->translated = -1;                  /* pass-through program: later */
     }
@@ -903,6 +912,47 @@ static void vsh_capture(uint32_t pdecl, uint32_t pfunc, uint32_t phandle)
 
 static float *s_vconv;
 static size_t s_vconv_cap;
+
+/* The visor offsets four reads of the captured scene. Evaluate the title's
+ * scale and offset in guest texture units before mapping each tap onto the
+ * host capture, then pass its window coordinates through as XYZRHW. */
+static void zoom_blur_vertices(float *vertices, size_t count)
+{
+    float uv_scale[4][2], uv_offset[4][2];
+    int wide = s_gvp_full && s_k < 1.0f && !split_screen();
+    for (int st = 0; st < 4; st++) {
+        const float *c = (const float *)gptr(VSH_SHADOW_CONSTANTS + (96u + st) * 16u);
+        const grab_t *g = grab_find(s_tex[st]);
+        float au = 1, av = 1, bu = 0, bv = 0;
+        if (g) {
+            au = g->au; av = g->av; bu = g->bu; bv = g->bv;
+            IDirect3DDevice8_SetTexture(s_dev, st, (IDirect3DBaseTexture8 *)s_grab_tex);
+        } else if (s_tex[st] && fmt_is_linear((MEM32(s_tex[st] + 12) >> 8) & 255)) {
+            uint32_t size = MEM32(s_tex[st] + 16);
+            au = 1.0f / ((size & 4095u) + 1);
+            av = 1.0f / (((size >> 12) & 4095u) + 1);
+        }
+        uv_scale[st][0] = c[0] * au; uv_scale[st][1] = c[0] * av;
+        uv_offset[st][0] = c[1] * au + bu; uv_offset[st][1] = c[2] * av + bv;
+        IDirect3DDevice8_SetTextureStageState(s_dev, st, D3DTSS_TEXCOORDINDEX, st);
+        IDirect3DDevice8_SetTextureStageState(s_dev, st, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+    }
+    if (s_cap && count)
+        fprintf(s_cap, "       visor xy=(%g,%g)..(%g,%g) uv0=(%g,%g) grab=%d\n",
+                vertices[0], vertices[1], vertices[(count-1)*12], vertices[(count-1)*12+1],
+                vertices[4], vertices[5], grab_find(s_tex[0]) != NULL);
+    for (size_t i = 0; i < count; i++) {
+        float *p = vertices + i * 12;
+        float u = p[4], v = p[5];
+        p[0] = wide ? p[0] * s_bbw / 640.0f : s_hx0 + p[0] * s_hs;
+        p[1] = wide ? p[1] * s_bbh / 480.0f : s_hy0 + p[1] * s_hs;
+        for (int st = 0; st < 4; st++) {
+            p[4 + st * 2] = u * uv_scale[st][0] + uv_offset[st][0];
+            p[5 + st * 2] = v * uv_scale[st][1] + uv_offset[st][1];
+        }
+    }
+    IDirect3DDevice8_SetVertexShader(s_dev, D3DFVF_XYZRHW | D3DFVF_TEX4);
+}
 
 /* Convert vertices [lo, hi] (Xbox vertex numbers) to float4 per input. */
 static const float *vsh_build_vertices(const vsh_rec *r, uint32_t lo, uint32_t hi, int *stride_out)
@@ -919,7 +969,8 @@ static const float *vsh_build_vertices(const vsh_rec *r, uint32_t lo, uint32_t h
         base[k] = vb ? phys_to_va(MEM32(vb + 4)) : 0;
         stride[k] = s_stream_stride[k];
     }
-    need = (size_t)(hi - lo + 1) * (size_t)nregs * 4;
+    int floats_per_vertex = r->zoom_blur ? 12 : nregs * 4;
+    need = (size_t)(hi - lo + 1) * floats_per_vertex;
     if (need > s_vconv_cap) {
         free(s_vconv);
         s_vconv_cap = need + need / 2;
@@ -935,8 +986,10 @@ static const float *vsh_build_vertices(const vsh_rec *r, uint32_t lo, uint32_t h
             vsh_fetch(r->in_type[reg],
                       (const uint8_t *)gptr(base[st] + v * stride[st] + r->in_offset[reg]), dst);
         }
+        dst += floats_per_vertex - nregs * 4;
     }
-    *stride_out = nregs * 16;
+    if (r->zoom_blur) zoom_blur_vertices(s_vconv, hi - lo + 1);
+    *stride_out = floats_per_vertex * sizeof(float);
     return s_vconv;
 }
 

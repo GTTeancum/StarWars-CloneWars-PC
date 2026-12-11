@@ -98,6 +98,16 @@ static HRESULT cw_set_tex(IDirect3DDevice8 *d, DWORD stage, IDirect3DBaseTexture
 
 /* ---- switch and logging ----------------------------------------------- */
 
+/* The zoom visor is one centered overlay assembled from several HUD sprites. */
+static int s_drawing_visor;
+void sub_0010C430_gen(void);
+void sub_0010C430(void)
+{
+    ++s_drawing_visor;
+    sub_0010C430_gen();
+    --s_drawing_visor;
+}
+
 static int hle_on(void)
 {
 #if HLE_D3D8_AVAILABLE
@@ -456,7 +466,7 @@ static void rt_note_shown(void)
 
 /* ---- textures ---------------------------------------------------------- */
 
-#include "../../../xboxrecomp/src/d3d/d3d8_swizzle.h"
+#include "d3d8_swizzle.h"
 
 typedef struct {
     uint32_t data, format, size, sample;
@@ -1394,6 +1404,7 @@ static void cap_draw(const char *kind, uint32_t xprim, uint32_t nverts, uint32_t
 static const uint8_t *rhw_map(const uint8_t *v, uint32_t lo, uint32_t hi, uint32_t stride);
 static void rhw_inset_quads(const uint8_t *v, uint32_t nverts, uint32_t stride);
 static const uint8_t *grab_fix_uv(const uint8_t *v, uint32_t lo, uint32_t hi, uint32_t stride);
+static int s_gvp_full = 1;               /* the title's viewport is the whole 640x480 screen */
 static int split_screen(void);
 static int hud_anchor_ff(const uint8_t *v, uint32_t lo, uint32_t hi, uint32_t stride);
 static void proj_apply(void);
@@ -1647,7 +1658,6 @@ static int   s_gvp_have;
 static D3DMATRIX s_proj;
 static D3DMATRIX s_view = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
 static D3DMATRIX s_world = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-static int s_gvp_full = 1;               /* the title's viewport is the whole 640x480 screen */
 static int   s_proj_have;
 
 static void proj_apply(void)
@@ -1773,7 +1783,7 @@ static const uint8_t *rhw_map(const uint8_t *v, uint32_t lo, uint32_t hi, uint32
          * widened view. CW_NO_HUD_ANCHOR=1 disables. */
         /* Pieces reaching past the 640-wide screen are placed on 3D points
          * the widened view shows beside it (target brackets): never HUD. */
-        if (ox > 0.0f && s_k < 1.0f && minx >= 0.0f && maxx <= 640.0f && !split_screen() &&
+        if (!s_drawing_visor && ox > 0.0f && s_k < 1.0f && minx >= 0.0f && maxx <= 640.0f && !split_screen() &&
             MEM32(0x005ED8B0u) == 0 && !env_cached("CW_NO_HUD_ANCHOR")) {
             /* Judged by the piece's centre (the radar rotates; its bounding
              * box does not stay put). Large or tall pieces with their centre

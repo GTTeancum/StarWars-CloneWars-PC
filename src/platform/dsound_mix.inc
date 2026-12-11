@@ -2,17 +2,11 @@
  * dsound_mix.inc -- host audio output for the DirectSound replacement.
  * Included at the end of dsound.c.
  *
- * The replacement above keeps every buffer's and stream's state the way the
- * title sees it: data pointer, format, volume, frequency, and the tick the
- * current play (or the head stream packet) began. That is enough to render
- * sound without touching the timing model: a mixer thread asks, for each
- * output sample, "which source frame is this voice at now?" -- elapsed time
- * since the voice's start tick times its rate -- and reads it from guest
- * memory. Stream packets complete on the same clock (hle_stream_advance),
- * so a stream's audio runs across packets exactly as fast as the title sees
- * them finish.
+ * The mixer advances each voice by the source frames actually consumed.
+ * waveOut queues PCM ahead of playback, so its write position cannot be
+ * compared with the wall-clock tick when the game started a new voice.
  *
- * Output: winmm waveOut, 44.1 kHz stereo 16-bit, four 40 ms blocks queued.
+ * Output: winmm waveOut, 44.1 kHz stereo 16-bit, six 40 ms blocks queued.
  * Formats: PCM 8/16-bit and Xbox ADPCM (tag 0x0069, 36 bytes per channel
  * per 64-sample block, IMA nibbles). Volume is hundredths of a dB. Mix bins,
  * 3D position and effects are ignored (a voice plays centred).
@@ -34,7 +28,11 @@ typedef struct {
 } mix_fmt;
 
 static mix_fmt  s_mfmt[MIX_MAXFMT];
-static uint32_t s_mbufs[MIX_MAXBUF];
+typedef struct {
+    uint32_t obj;
+    uint64_t phase;  /* source frame position in units of 1/MIX_RATE */
+} mix_voice;
+static mix_voice s_mbufs[MIX_MAXBUF];
 static int      s_mix_on = -1;
 
 static mix_fmt *mix_fmt_of(uint32_t obj, int create)
@@ -58,10 +56,15 @@ static mix_fmt *mix_fmt_of(uint32_t obj, int create)
 /* Whether the mixer will play (and so complete) this stream's packets. If
  * not -- unknown format -- the stream completes on the wall clock instead,
  * so a title waiting on it never hangs. */
+static int mix_supported(const mix_fmt *f)
+{
+    return f && f->ch && ((f->tag == 0x0069 && f->ch <= 2) ||
+                         (f->tag == 1 && (f->bits == 8 || f->bits == 16)));
+}
+
 static int mix_can_play(uint32_t s)
 {
-    mix_fmt *f = mix_fmt_of(s, 0);
-    return f && (f->tag == 0x0069 || f->tag == 1) && f->ch && (f->bits == 8 || f->bits == 16 || f->tag == 0x0069);
+    return mix_supported(mix_fmt_of(s, 0));
 }
 
 static void mix_note_format(uint32_t obj, uint32_t wfx)
@@ -92,9 +95,24 @@ static void mix_track_buffer(uint32_t b, int add)
 {
     int i;
     for (i = 0; i < MIX_MAXBUF; i++) {
-        if (add && !s_mbufs[i]) { s_mbufs[i] = b; return; }
-        if (!add && s_mbufs[i] == b) { s_mbufs[i] = 0; return; }
+        if (add && !s_mbufs[i].obj) {
+            s_mbufs[i].obj = b;
+            s_mbufs[i].phase = 0;
+            MEM32(b + O_MIX_SLOT) = i + 1;
+            return;
+        }
+        if (!add && s_mbufs[i].obj == b) {
+            s_mbufs[i].obj = 0;
+            MEM32(b + O_MIX_SLOT) = 0;
+            return;
+        }
     }
+}
+
+static void mix_rewind_buffer(uint32_t b)
+{
+    uint32_t slot = MEM32(b + O_MIX_SLOT);
+    if (slot) s_mbufs[slot - 1].phase = 0;
 }
 
 /* ---- sample access ------------------------------------------------------ */
@@ -182,37 +200,43 @@ static float mix_gain(uint32_t obj)
 
 static float s_acc[MIX_BLOCK * 2];
 
-/* Add a buffer voice for output frames [0, MIX_BLOCK) starting at time t0
- * (milliseconds, same clock as GetTickCount). */
-static void mix_buffer(uint32_t b, double t0)
+static uint32_t mix_packet_frames(const mix_fmt *f, uint32_t size);
+
+static void mix_buffer(mix_voice *voice)
 {
-    const mix_fmt *f = mix_fmt_of(b, 0);
-    uint32_t st = MEM32(b + O_STATUS), data = MEM32(b + O_DATA), bytes = MEM32(b + O_BYTES);
-    uint32_t pstart = MEM32(b + O_PSTART), plen = MEM32(b + O_PLEN), rate = MEM32(b + O_FREQ);
+    uint32_t b = voice->obj, st = MEM32(b + O_STATUS);
+    uint32_t data = MEM32(b + O_DATA), bytes = MEM32(b + O_BYTES);
+    uint32_t start = MEM32(b + O_PSTART), len = MEM32(b + O_PLEN);
+    uint32_t rate = MEM32(b + O_FREQ);
+    const mix_fmt *f;
+    uint64_t end, pos = voice->phase;
     adpcm_cache c;
-    float g;
-    int i, fpb;
-    uint32_t frames;
-    if (!f || !(st & DSBSTATUS_PLAYING) || !data || !rate) return;
-    g = mix_gain(b);
-    if (g <= 0.0f) return;
-    if (plen) { data += pstart; bytes = plen; }
-    fpb = f->tag == 0x0069 ? 0 : (f->bits == 8 ? 1 : 2) * (f->ch ? f->ch : 1);
-    frames = f->tag == 0x0069 ? (bytes / (36u * (f->ch ? f->ch : 1))) * 64u : bytes / (uint32_t)fpb;
-    if (!frames) return;
-    memset(&c, 0, sizeof c); c.base = 0xFFFFFFFFu;
-    for (i = 0; i < MIX_BLOCK; i++) {
-        double t = t0 + i * (1000.0 / MIX_RATE) - (double)MEM32(b + O_T0);
-        double pos = t * rate / 1000.0;
-        uint32_t fr;
+    float gain;
+    if (!(st & DSBSTATUS_PLAYING) || !data || !rate) return;
+    f = mix_fmt_of(b, 0);
+    if (!mix_supported(f)) return;
+    if (start > bytes) start = bytes;
+    data += start;
+    bytes -= start;
+    if (len && len < bytes) bytes = len;
+    end = (uint64_t)mix_packet_frames(f, bytes) * MIX_RATE;
+    gain = mix_gain(b);
+    c.base = 0xFFFFFFFFu;
+    for (int i = 0; i < MIX_BLOCK && end; i++) {
         float l, r;
-        if (pos < 0) continue;
-        fr = (uint32_t)pos;
-        if (st & DSBSTATUS_LOOPING) fr %= frames;
-        else if (fr >= frames) break;
-        if (!mix_frame(f, data, bytes, fr, &c, &l, &r)) continue;
-        s_acc[2 * i] += l * g; s_acc[2 * i + 1] += r * g;
+        if (pos >= end) {
+            if (!(st & DSBSTATUS_LOOPING)) break;
+            pos %= end;
+        }
+        if (gain > 0 && mix_frame(f, data, bytes, (uint32_t)(pos / MIX_RATE), &c, &l, &r)) {
+            s_acc[2 * i] += l * gain;
+            s_acc[2 * i + 1] += r * gain;
+        }
+        pos += rate;
     }
+    voice->phase = pos;
+    if (!end || (pos >= end && !(st & DSBSTATUS_LOOPING)))
+        MEM32(b + O_STATUS) = 0;
 }
 
 /* A stream plays its queued packets back to back. The play position (source
@@ -240,7 +264,7 @@ static uint32_t mix_packet_frames(const mix_fmt *f, uint32_t size)
     return f->tag == 0x0069 ? (size / (36u * ch)) * 64u : size / ((f->bits == 8 ? 1u : 2u) * ch);
 }
 
-static void mix_stream(uint32_t s, double t0)
+static void mix_stream(uint32_t s)
 {
     const mix_fmt *f = mix_fmt_of(s, 0);
     uint32_t rate = MEM32(s + O_FREQ);
@@ -248,7 +272,6 @@ static void mix_stream(uint32_t s, double t0)
     adpcm_cache c;
     int i;
     float g;
-    (void)t0;
     if (!f || !rate || !pos || !mix_can_play(s) || (MEM32(s + O_STATUS) & DSSTREAMSTATUS_PAUSED)) return;
     g = mix_gain(s);
     step = (double)rate / MIX_RATE;
@@ -284,7 +307,6 @@ static DWORD WINAPI mix_thread(LPVOID unused)
     WAVEFORMATEX wf;
     WAVEHDR hdr[MIX_NBUF];
     static int16_t pcm[MIX_NBUF][MIX_BLOCK * 2];
-    double clock;
     int i, next = 0;
     (void)unused;
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
@@ -304,27 +326,22 @@ static DWORD WINAPI mix_thread(LPVOID unused)
         waveOutPrepareHeader(wo, &hdr[i], sizeof hdr[i]);
         hdr[i].dwFlags |= WHDR_DONE;
     }
-    s_mixer_drives_streams = 1;
+    hle_lock_tag("mixer");
+    s_mixer_running = 1;
+    hle_unlock();
     fprintf(stderr, "[AUDIO] output open: %d Hz stereo, %d x %d ms\n", MIX_RATE, MIX_NBUF,
             MIX_BLOCK * 1000 / MIX_RATE);
-    clock = (double)GetTickCount();
     for (;;) {
         WAVEHDR *h = &hdr[next];
-        double now;
         if (!(h->dwFlags & WHDR_DONE)) { Sleep(5); continue; }
-        /* Render the window that starts where the last one ended; if the
-         * mixer fell behind (or ran ahead) of the tick clock by more than a
-         * few blocks, jump back into step. */
-        now = (double)GetTickCount();
-        if (clock < now - 200.0 || clock > now + 400.0) clock = now;
         memset(s_acc, 0, sizeof s_acc);
         hle_lock_tag("mixer");
         for (i = 0; i < MIX_MAXBUF; i++)
-            if (s_mbufs[i] && hle_is(s_mbufs[i], HLE_KIND_BUFFER))
-                mix_buffer(s_mbufs[i], clock);
+            if (s_mbufs[i].obj)
+                mix_buffer(&s_mbufs[i]);
         for (i = 0; i < HLE_MAX_STREAMS; i++)
             if (s_streams[i] && hle_is(s_streams[i], HLE_KIND_STREAM))
-                mix_stream(s_streams[i], clock);
+                mix_stream(s_streams[i]);
         hle_unlock();
         for (i = 0; i < MIX_BLOCK * 2; i++) {
             float v = s_acc[i] * 0.5f;
@@ -363,15 +380,16 @@ static DWORD WINAPI mix_thread(LPVOID unused)
             if (t - last > 60000) {
                 int k, live = 0, used = 0;
                 last = t;
+                hle_lock_tag("mixer");
                 for (k = 0; k < MIX_MAXFMT; k++) if (s_mfmt[k].obj) {
                     used++;
                     if (hle_is(s_mfmt[k].obj, HLE_KIND_BUFFER) || hle_is(s_mfmt[k].obj, HLE_KIND_STREAM)) live++;
                 }
+                hle_unlock();
                 fprintf(stderr, "[AUDIO] format slots %d used, %d live, of %d\n", used, live, MIX_MAXFMT);
                 fflush(stderr);
             }
         }
-        clock += MIX_BLOCK * 1000.0 / MIX_RATE;
         if (cw_headless_muted())    /* mixed as usual, played as silence */
             memset(h->lpData, 0, h->dwBufferLength);
         waveOutWrite(wo, h, sizeof *h);

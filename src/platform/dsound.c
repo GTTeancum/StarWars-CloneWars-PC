@@ -46,6 +46,7 @@ int cw_headless_muted(void);   /* src/host/main.c */
 static void mix_note_format(uint32_t obj, uint32_t wfx);
 static void mix_track_buffer(uint32_t b, int add);
 static void mix_start(void);
+static void mix_rewind_buffer(uint32_t b);
 static int mix_can_play(uint32_t s);
 
 /* ---- constants -------------------------------------------------------- */
@@ -94,6 +95,7 @@ enum {
     O_PLEN      = 0x2C,
     O_T0        = 0x30,   /* tick the current play (or packet) began */
     O_CB        = 0x34,   /* stream: completion callback */
+    O_MIX_SLOT  = O_CB,   /* buffer: one-based index in the host mixer */
     O_CBCTX     = 0x38,   /* stream: callback stream context */
     O_NPKT      = 0x3C,   /* stream: queued packet count */
     O_PKT       = 0x40,   /* stream: queued XMEDIAPACKET copies */
@@ -301,14 +303,14 @@ static void hle_stream_pop(uint32_t s, uint32_t *out)
  * way the hardware completes them. Completing on a wall clock while the mixer
  * rendered ahead of it meant the next packet was not queued yet when the mixer
  * got there -- regular dropouts during movies and music. */
-static volatile int s_mixer_drives_streams;
+static volatile int s_mixer_running;
 
 static void hle_stream_advance(uint32_t s)
 {
     uint32_t now = (uint32_t)GetTickCount();
     if (MEM32(s + O_STATUS) & DSSTREAMSTATUS_PAUSED)
         return;
-    if (s_mixer_drives_streams && mix_can_play(s)) {
+    if (s_mixer_running && mix_can_play(s)) {
         if (!MEM32(s + O_NPKT) && (MEM32(s + O_STATUS) & HLE_STREAM_DRAINING)) {
             hle_stream_track(s, 0);
             MEM32(s + O_MAGIC) = 0;
@@ -435,7 +437,7 @@ static void hle_run_callbacks(int may_wait)
 }
 
 static __declspec(thread) int s_unlock_no_wait;
-static void hle_unlock(void)
+static void hle_unlock_impl(int run_callbacks)
 {
     int outer;
     if (!s_lock_ready) return;
@@ -447,9 +449,15 @@ static void hle_unlock(void)
                     (unsigned long)held, (unsigned long)GetCurrentThreadId());
     }
     LeaveCriticalSection(&s_lock);
-    if (outer)
+    if (outer && run_callbacks)
         hle_run_callbacks(!s_unlock_no_wait);
 }
+
+static void hle_unlock(void) { hle_unlock_impl(1); }
+
+/* Buffer calls only publish state to the mixer. Leave pending guest callbacks
+ * to the usual stream and periodic entry points, preserving the caller's registers. */
+static void hle_unlock_buffer(void) { hle_unlock_impl(0); }
 
 static void hle_dsound_periodic(void)
 {
@@ -717,6 +725,7 @@ void sub_002F5927(void) { hle_lock_tag("dowork"); sub_002F5927_body(); hle_unloc
 /* 0x002F6B51 IDirectSound_CreateSoundBuffer(pThis, pdsbd, ppBuffer, pUnk) */
 void sub_002F6B51(void)
 {
+    hle_lock();
     uint32_t desc = ARG(1), pp = ARG(2), b;
     hle_vtables_init();
     b = hle_new(HLE_KIND_BUFFER, s_plain_vtbl);
@@ -729,12 +738,14 @@ void sub_002F6B51(void)
     if (pp)
         MEM32(pp) = b;
     g_eax = b ? DS_OK : DSERR_OUTOFMEMORY;
+    hle_unlock_buffer();
     RET(4);
 }
 
 /* 0x002F49CB IDirectSoundBuffer_Release(pThis) */
 void sub_002F49CB(void)
 {
+    hle_lock();
     uint32_t b = ARG(0);
     g_eax = 0;
     if (hle_is(b, HLE_KIND_BUFFER) && MEM32(b + O_REFS)) {
@@ -754,6 +765,7 @@ void sub_002F49CB(void)
         }
         g_eax = refs;
     }
+    hle_unlock_buffer();
     RET(1);
 }
 
@@ -763,7 +775,9 @@ static int hle_buffer_playing(uint32_t b)
     uint32_t st = MEM32(b + O_STATUS), len;
     if (!(st & DSBSTATUS_PLAYING))
         return 0;
-    if (st & DSBSTATUS_LOOPING)
+    if ((st & DSBSTATUS_LOOPING) ||
+        (s_mixer_running && MEM32(b + O_MIX_SLOT) && MEM32(b + O_DATA) &&
+         MEM32(b + O_FREQ) && mix_can_play(b)))
         return 1;
     len = MEM32(b + O_PLEN) ? MEM32(b + O_PLEN) : MEM32(b + O_BYTES);
     if ((uint32_t)GetTickCount() - MEM32(b + O_T0) >= hle_ms(b, len)) {
@@ -776,15 +790,18 @@ static int hle_buffer_playing(uint32_t b)
 /* 0x002F585A IDirectSoundBuffer_Play(pThis, r1, r2, dwFlags) */
 void sub_002F585A(void)
 {
+    hle_lock();
     uint32_t b = ARG(0), flags = ARG(3);
     if (hle_is(b, HLE_KIND_BUFFER)) {
         ALOG("buf %08X play flags %X data %08X bytes %u plen %u rate %u bps %u vol %d", b, flags,
              MEM32(b + O_DATA), MEM32(b + O_BYTES), MEM32(b + O_PLEN), MEM32(b + O_FREQ), MEM32(b + O_BPS),
              (int)MEM32(b + O_VOLUME));
+        mix_rewind_buffer(b);
         MEM32(b + O_STATUS) = DSBSTATUS_PLAYING |
                               ((flags & DSBPLAY_LOOPING) ? DSBSTATUS_LOOPING : 0);
         MEM32(b + O_T0) = (uint32_t)GetTickCount();
     }
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(4);
 }
@@ -792,10 +809,12 @@ void sub_002F585A(void)
 /* 0x002F587E IDirectSoundBuffer_Stop(pThis) */
 void sub_002F587E(void)
 {
+    hle_lock();
     if (hle_is(ARG(0), HLE_KIND_BUFFER) && (MEM32(ARG(0) + O_STATUS) & DSBSTATUS_PLAYING))
         ALOG("buf %08X stop after %u ms (ret %08X)", ARG(0), (unsigned)GetTickCount() - MEM32(ARG(0) + O_T0), MEM32(g_esp));
     if (hle_is(ARG(0), HLE_KIND_BUFFER))
         MEM32(ARG(0) + O_STATUS) = 0;
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(1);
 }
@@ -803,10 +822,12 @@ void sub_002F587E(void)
 /* 0x002F5896 IDirectSoundBuffer_StopEx(pThis, REFERENCE_TIME rt, dwFlags) */
 void sub_002F5896(void)
 {
+    hle_lock();
     if (hle_is(ARG(0), HLE_KIND_BUFFER) && (MEM32(ARG(0) + O_STATUS) & DSBSTATUS_PLAYING))
         ALOG("buf %08X stopex after %u ms (ret %08X)", ARG(0), (unsigned)GetTickCount() - MEM32(ARG(0) + O_T0), MEM32(g_esp));
     if (hle_is(ARG(0), HLE_KIND_BUFFER))
         MEM32(ARG(0) + O_STATUS) = 0;
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(4);
 }
@@ -814,11 +835,13 @@ void sub_002F5896(void)
 /* 0x002F58DA IDirectSoundBuffer_GetStatus(pThis, pdwStatus) */
 void sub_002F58DA(void)
 {
+    hle_lock();
     uint32_t b = ARG(0), pdw = ARG(1), st = 0;
     if (hle_is(b, HLE_KIND_BUFFER) && hle_buffer_playing(b))
         st = MEM32(b + O_STATUS);
     if (pdw)
         MEM32(pdw) = st;
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(2);
 }
@@ -826,6 +849,7 @@ void sub_002F58DA(void)
 /* 0x002F6836 IDirectSoundBuffer_SetBufferData(pThis, pvData, dwBytes) */
 void sub_002F6836(void)
 {
+    hle_lock();
     uint32_t b = ARG(0);
     if (hle_is(b, HLE_KIND_BUFFER)) {
         MEM32(b + O_DATA)   = ARG(1);
@@ -833,6 +857,7 @@ void sub_002F6836(void)
         MEM32(b + O_PSTART) = 0;
         MEM32(b + O_PLEN)   = 0;
     }
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(3);
 }
@@ -840,11 +865,13 @@ void sub_002F6836(void)
 /* 0x002F612F IDirectSoundBuffer_SetPlayRegion(pThis, dwStart, dwLength) */
 void sub_002F612F(void)
 {
+    hle_lock();
     uint32_t b = ARG(0);
     if (hle_is(b, HLE_KIND_BUFFER)) {
         MEM32(b + O_PSTART) = ARG(1);
         MEM32(b + O_PLEN)   = ARG(2);
     }
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(3);
 }
@@ -852,8 +879,10 @@ void sub_002F612F(void)
 /* 0x002F608D IDirectSoundBuffer_SetFormat(pThis, pwfx) */
 void sub_002F608D(void)
 {
+    hle_lock();
     if (hle_is(ARG(0), HLE_KIND_BUFFER))
         hle_set_format(ARG(0), ARG(1));
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(2);
 }
@@ -861,8 +890,10 @@ void sub_002F608D(void)
 /* 0x002F5806 IDirectSoundBuffer_SetVolume(pThis, lVolume) */
 void sub_002F5806(void)
 {
+    hle_lock();
     if (hle_is(ARG(0), HLE_KIND_BUFFER))
         MEM32(ARG(0) + O_VOLUME) = ARG(1);
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(2);
 }
@@ -873,11 +904,13 @@ void sub_002F5806(void)
  * one-shot durations stay right. */
 void sub_002F60A9(void)
 {
+    hle_lock();
     uint32_t b = ARG(0), f = ARG(1);
     if (hle_is(b, HLE_KIND_BUFFER) && f && MEM32(b + O_FREQ)) {
         MEM32(b + O_BPS) = (uint32_t)(((uint64_t)MEM32(b + O_BPS) * f) / MEM32(b + O_FREQ));
         MEM32(b + O_FREQ) = f;
     }
+    hle_unlock_buffer();
     g_eax = DS_OK;
     RET(2);
 }
