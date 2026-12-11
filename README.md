@@ -1,5 +1,6 @@
 # Star Wars: The Clone Wars — PC
 
+> [!IMPORTANT]
 > **Support has ended for this project.**
 
 A native Windows port of the 2002 Xbox game *Star Wars: The Clone Wars*
