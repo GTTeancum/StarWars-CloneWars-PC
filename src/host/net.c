@@ -155,7 +155,7 @@ static uint32_t tx_buf_va(uint32_t p)
  * written as their first two parts only (68.38.*.*): logs get posted in
  * public issues. That is still enough to tell whether a joiner found the
  * host's network. */
-#define CW_VERSION "0.9.1b"
+#define CW_VERSION "0.9.2b"
 
 static FILE *s_olog;
 static SRWLOCK s_olog_lock = SRWLOCK_INIT;
