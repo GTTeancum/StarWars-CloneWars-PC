@@ -1,5 +1,7 @@
 # Star Wars: The Clone Wars — PC
 
+> **Support has ended for this project.**
+
 A native Windows port of the 2002 Xbox game *Star Wars: The Clone Wars*
 (LucasArts / Pandemic Studios), built by **static recompilation**: the game's
 x86 code is translated into C and compiled into a Windows executable. There is
